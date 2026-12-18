@@ -93,6 +93,37 @@ class RecordingStreamTests(unittest.TestCase):
             ws.send_json({"chunk_no": 1, "audio_base64": audio})
             self.assertFalse(ws.receive_json()["duplicate"])
 
+    def test_assignee_subprotocol_authenticates_dev_assignee_mode(self):
+        """UI 기본값인 담당자 모드는 OIDC 토큰이 없어 `assignee.<이름>` Subprotocol로
+        인증한다 — REST의 `X-Workmate-Assignee`와 같은 사용자 매핑을 쓴다(2026-11-17)."""
+
+        from urllib.parse import quote
+
+        from app.internal_chat import ASSIGNEE_TO_USER_ID
+
+        assignee_user_id = ASSIGNEE_TO_USER_ID["변해훈"]
+        app.dependency_overrides[_authenticated_user_or_assignee] = lambda: assignee_user_id
+        try:
+            self.client.post("/api/v1/meetings", json={"meeting_id": "stream-assignee", "title": "담당자 모드 녹음"})
+        finally:
+            app.dependency_overrides[_authenticated_user_or_assignee] = lambda: "user-a"
+        protocol = f"assignee.{quote('변해훈')}"
+        audio = base64.b64encode(b"pcm-assignee").decode()
+        with self.client.websocket_connect("/api/v1/meetings/stream-assignee/recording-stream", subprotocols=[protocol]) as ws:
+            self.assertEqual(ws.accepted_subprotocol, protocol)
+            ws.send_json({"chunk_no": 0, "audio_base64": audio})
+            self.assertFalse(ws.receive_json()["duplicate"])
+
+    def test_unknown_assignee_subprotocol_is_rejected(self):
+        from urllib.parse import quote
+
+        from starlette.websockets import WebSocketDisconnect
+
+        with self.assertRaises(WebSocketDisconnect) as raised:
+            with self.client.websocket_connect("/api/v1/meetings/stream-2/recording-stream", subprotocols=[f"assignee.{quote('없는사람')}"]) as ws:
+                ws.receive_json()
+        self.assertEqual(raised.exception.code, 4401)
+
     def test_header_auth_leaves_subprotocol_unselected(self):
         """헤더 인증 경로는 애초에 Subprotocol을 제시하지 않으므로 선택할
         것도 없다 — `accept(subprotocol=None)`이 기존 동작과 같아야 한다."""

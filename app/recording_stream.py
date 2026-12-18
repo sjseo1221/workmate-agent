@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
@@ -72,6 +73,21 @@ def _credentials(websocket: WebSocket) -> tuple[str, str, str | None]:
         # 브라우저가 Handshake를 성공으로 판단한다 — 값 자체의 의미는
         # 없고(자격 증명은 이미 위에서 파싱함) 협상 규칙만 만족시키면 된다.
         return f"Bearer {token}", subprotocol_user_id, offered[0]
+    # 담당자 모드(UI 기본값 `dev-assignee:<이름>`)는 OIDC 토큰이 없어 위 두 경로를
+    # 쓸 수 없다 — REST 라우터가 `X-Workmate-Assignee` 헤더를 받는 것과 같은 매핑을
+    # `assignee.<percent-encoded 이름>` Subprotocol로 받는다(2026-11-17, 통합 테스트
+    # 시나리오 1에서 담당자 모드의 실시간 녹음이 항상 실패하는 결함을 발견해 추가).
+    raw_assignee = next((item[len("assignee."):] for item in offered if item.startswith("assignee.")), "")
+    if raw_assignee:
+        from app.internal_chat import ASSIGNEE_TO_USER_ID
+
+        try:
+            assignee_user_id = ASSIGNEE_TO_USER_ID.get(unquote(raw_assignee, errors="strict"))
+        except UnicodeDecodeError:
+            assignee_user_id = None
+        if assignee_user_id:
+            chosen = next(item for item in offered if item.startswith("assignee."))
+            return f"Bearer assignee:{assignee_user_id}", assignee_user_id, chosen
     return "", "", None
 
 
