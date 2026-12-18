@@ -1015,5 +1015,158 @@ class DefaultContextTests(unittest.TestCase):
         self.assertEqual(result["proposals"], [])
 
 
+class IntegrationScenarioGuardTests(unittest.IsolatedAsyncioTestCase):
+    """2026-11-17 통합 테스트 시나리오 1에서 재현한 두 결함의 회귀 테스트.
+
+    1) Router가 회의 내용 질문에 검색 없이 "정보가 없습니다"로 답한 경우, 분석된
+       회의가 있으면 회의록 검색으로 한 번 더 확인한다.
+    2) Router가 회의 Action Item 추가 요청을 `manage_tasks(create)`로 고르면,
+       대기 중 Action Item 승인(`review_action_items`)으로 바꾼다.
+    """
+
+    ANALYZED_CONTEXT = {"meetings": [{"meeting_id": "m-1", "title": "보험금 청구 시스템 2차 오픈 점검", "has_analysis": True}], "proposals": []}
+
+    def setUp(self) -> None:
+        patcher = patch.object(assistant_router, "_with_default_context", side_effect=lambda context, user_id: context)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _search_result(insufficient: bool) -> WorkflowResult:
+        return WorkflowResult(
+            artifact_name="grounded_answer",
+            artifact_description="",
+            text="{}",
+            data={"type": "grounded_answer", "data": {"answer": "5초로 상향하기로 확정했습니다.", "sources": [], "insufficient_evidence": insufficient}},
+            mock=False,
+        )
+
+    async def test_no_information_reply_falls_back_to_grounded_meeting_search(self) -> None:
+        fake_registry = AsyncMock()
+        fake_registry.execute.return_value = self._search_result(insufficient=False)
+        no_info = RoutedAction(action="reply", reply="청구 접수 API 타임아웃 정보는 확인되지 않습니다.", skill_id=None, arguments=None)
+        with patch.object(assistant_router, "route", return_value=no_info):
+            with patch.object(assistant_router, "phrase_answer", return_value="5초로 상향하기로 확정했습니다.") as fake_phrase:
+                with patch("app.a2a.runtime.workflow_registry", return_value=fake_registry):
+                    result = await assistant_ask_workflow(_request(text="청구 접수 API 타임아웃 몇 초로 하기로 했지?", context=self.ANALYZED_CONTEXT))
+        executed = fake_registry.execute.call_args.args[0]
+        self.assertEqual(executed.skill_id, "search_meetings")
+        self.assertEqual(executed.payload["query"], "청구 접수 API 타임아웃 몇 초로 하기로 했지?")
+        self.assertEqual(fake_phrase.call_args.args[1], "search_meetings")
+        self.assertEqual(result.data["data"]["executed_skill_id"], "search_meetings")
+        self.assertEqual(result.markdown, "5초로 상향하기로 확정했습니다.")
+
+    async def test_insufficient_search_keeps_the_original_reply(self) -> None:
+        fake_registry = AsyncMock()
+        fake_registry.execute.return_value = self._search_result(insufficient=True)
+        no_info = RoutedAction(action="reply", reply="모바일 앱 디자인 이야기는 확인할 수 없습니다.", skill_id=None, arguments=None)
+        with patch.object(assistant_router, "route", return_value=no_info):
+            with patch("app.a2a.runtime.workflow_registry", return_value=fake_registry):
+                result = await assistant_ask_workflow(_request(text="모바일 앱 디자인 얘기 나왔어?", context=self.ANALYZED_CONTEXT))
+        self.assertEqual(result.markdown, "모바일 앱 디자인 이야기는 확인할 수 없습니다.")
+        self.assertIsNone(result.data["data"]["executed_skill_id"])
+
+    async def test_no_fallback_search_without_an_analyzed_meeting(self) -> None:
+        context = {"meetings": [{"meeting_id": "m-1", "title": "회의", "has_analysis": False}], "proposals": []}
+        no_info = RoutedAction(action="reply", reply="정보가 없습니다.", skill_id=None, arguments=None)
+        with patch.object(assistant_router, "route", return_value=no_info):
+            with patch("app.a2a.runtime.workflow_registry") as registry_factory:
+                result = await assistant_ask_workflow(_request(text="타임아웃 몇 초야?", context=context))
+        registry_factory.assert_not_called()
+        self.assertEqual(result.markdown, "정보가 없습니다.")
+
+    async def test_read_email_by_query_always_mentions_the_30_day_window(self) -> None:
+        fake_registry = AsyncMock()
+        fake_registry.execute.return_value = WorkflowResult(artifact_name="read_email", artifact_description="", text="본문", data={"type": "email_content", "data": {"subject": "정기 배포"}}, mock=False)
+        routed = RoutedAction(action="call_skill", reply="찾아볼게요", skill_id="read_email", arguments={"query": "정기 배포 긴급 회의"})
+        with patch.object(assistant_router, "route", return_value=routed):
+            with patch.object(assistant_router, "phrase_answer", return_value="긴급 회의 참석 요청 메일입니다."):
+                with patch("app.a2a.runtime.workflow_registry", return_value=fake_registry):
+                    result = await assistant_ask_workflow(_request(text="정기 배포 긴급 회의 메일 요약해줘", context={"meetings": [], "proposals": []}))
+        self.assertIn("최근 30일", result.markdown)
+
+    async def test_read_email_by_message_id_does_not_add_the_window_note(self) -> None:
+        fake_registry = AsyncMock()
+        fake_registry.execute.return_value = WorkflowResult(artifact_name="read_email", artifact_description="", text="본문", data={"type": "email_content", "data": {}}, mock=False)
+        routed = RoutedAction(action="call_skill", reply="읽어볼게요", skill_id="read_email", arguments={"message_id": "m-1"})
+        with patch.object(assistant_router, "route", return_value=routed):
+            with patch.object(assistant_router, "phrase_answer", return_value="요약입니다."):
+                with patch("app.a2a.runtime.workflow_registry", return_value=fake_registry):
+                    result = await assistant_ask_workflow(_request(text="이 메일 요약해줘", context={"meetings": [], "proposals": []}))
+        self.assertEqual(result.markdown, "요약입니다.")
+
+    def test_calendar_proposal_times_carry_a_relative_day_label(self) -> None:
+        """"내일 일정"을 LLM이 ISO 시각으로 계산하지 않도록 코드가 상대 날짜를 붙인다(시나리오 2 회귀)."""
+
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+
+        tomorrow = (datetime.now(ZoneInfo("Asia/Seoul")) + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+        context = {"proposals": [{"source_type": "calendar", "calendar_id": "primary", "event_id": "e1", "title": "배포 리허설", "due_at": tomorrow.isoformat()}]}
+        text = assistant_router._format_context(context, "Asia/Seoul")
+        self.assertIn(f"일정 시각={tomorrow.isoformat()} (내일)", text)
+        self.assertIsNone(assistant_router._relative_day_label("not-a-date", "Asia/Seoul"))
+        self.assertEqual(assistant_router._relative_day_label((tomorrow + timedelta(days=4)).isoformat(), "Asia/Seoul"), "5일 후")
+
+    def test_no_information_pattern_targets_only_missing_information_claims(self) -> None:
+        """시나리오 1의 실제 결함 답변은 걸리고, 제안함 Context로 이미 맞게 답한
+        "그 외 일정은 없습니다" 같은 문장은 걸리지 않아야 한다(시나리오 2 회귀)."""
+
+        pattern = assistant_router._NO_INFORMATION_REPLY
+        for reply in (
+            "'보험금 청구 시스템 2차 오픈 점검' 회의의 저장된 요약에서 청구 접수 API 타임아웃 정보는 확인되지 않습니다.",
+            "'보험금 청구 시스템 2차 오픈 점검' 회의의 저장된 분석에는 2차 오픈일 확정 정보가 없습니다.",
+            "PG사 인증서 교체 일정에 대한 정보는 없습니다. 제안함에서 확인해 주세요.",
+            "'신규 캐릭터 설이 마법사 개발'의 진행 상황 정보가 없습니다.",
+        ):
+            self.assertIsNotNone(pattern.search(reply), reply)
+        for reply in (
+            "내일 오전 10시에 '보험금 청구 시스템 배포 리허설'이 있습니다. 그 외 일정은 없습니다.",
+            "오늘 마감인 할 일은 2건입니다. 지연된 할 일은 없습니다.",
+            "안녕하세요! 무엇을 도와드릴까요?",
+        ):
+            self.assertIsNone(pattern.search(reply), reply)
+
+    async def test_ordinary_reply_does_not_trigger_a_search(self) -> None:
+        reply = RoutedAction(action="reply", reply="안녕하세요! 무엇을 도와드릴까요?", skill_id=None, arguments=None)
+        with patch.object(assistant_router, "route", return_value=reply):
+            with patch("app.a2a.runtime.workflow_registry") as registry_factory:
+                await assistant_ask_workflow(_request(text="안녕", context=self.ANALYZED_CONTEXT))
+        registry_factory.assert_not_called()
+
+    async def test_task_create_matching_a_pending_action_item_becomes_an_approval(self) -> None:
+        analysis = {"meeting_id": "m-1", "action_items": [
+            {"action_item_id": "AI-2", "title": "보험금 지급 배치 이관 스크립트 작성", "approval_status": "rejected"},
+            {"action_item_id": "AI-3", "title": "통합 테스트 시나리오 정리 및 공유", "approval_status": "pending"},
+        ]}
+        fake_registry = AsyncMock()
+        fake_registry.execute.return_value = WorkflowResult(artifact_name="review_action_items", artifact_description="", text="1건 처리됨", data={"type": "action_items_review", "data": {"results": []}}, mock=False)
+        routed = RoutedAction(action="call_skill", reply="할 일로 추가할게요", skill_id="manage_tasks", arguments={"action": "create", "title": "통합 테스트 시나리오 정리하는 것"})
+        with patch.object(assistant_router, "route", return_value=routed):
+            with patch("app.action_item_api.get_meeting_analysis", return_value=analysis):
+                with patch.object(assistant_router, "phrase_answer", return_value="승인했습니다."):
+                    with patch("app.a2a.runtime.workflow_registry", return_value=fake_registry):
+                        result = await assistant_ask_workflow(_request(text="통합 테스트 시나리오 정리하는 것만 할 일에 추가해", context=self.ANALYZED_CONTEXT))
+        executed = fake_registry.execute.call_args.args[0]
+        self.assertEqual(executed.skill_id, "review_action_items")
+        self.assertEqual(executed.payload["meeting_id"], "m-1")
+        self.assertEqual(executed.payload["decisions"], [{"action_item_id": "AI-3", "decision": "approve"}])
+        self.assertIsNone(result.data["data"]["pending_action"])
+
+    async def test_unrelated_task_create_stays_a_manual_task(self) -> None:
+        analysis = {"meeting_id": "m-1", "action_items": [{"action_item_id": "AI-3", "title": "통합 테스트 시나리오 정리 및 공유", "approval_status": "pending"}]}
+        fake_registry = AsyncMock()
+        fake_registry.execute.return_value = WorkflowResult(artifact_name="manage_tasks", artifact_description="", text="ok", data={"type": "task_list", "data": {}}, mock=False)
+        routed = RoutedAction(action="call_skill", reply="추가할게요", skill_id="manage_tasks", arguments={"action": "create", "title": "사내 기술 세미나 자료 준비"})
+        with patch.object(assistant_router, "route", return_value=routed):
+            with patch("app.action_item_api.get_meeting_analysis", return_value=analysis):
+                with patch.object(assistant_router, "phrase_answer", return_value="추가했습니다."):
+                    with patch("app.a2a.runtime.workflow_registry", return_value=fake_registry):
+                        await assistant_ask_workflow(_request(text="할 일 추가해줘: 사내 기술 세미나 자료 준비", context=self.ANALYZED_CONTEXT))
+        executed = fake_registry.execute.call_args.args[0]
+        self.assertEqual(executed.skill_id, "manage_tasks")
+        self.assertEqual(executed.payload["title"], "사내 기술 세미나 자료 준비")
+
+
 if __name__ == "__main__":
     unittest.main()

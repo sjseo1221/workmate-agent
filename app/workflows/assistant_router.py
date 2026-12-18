@@ -41,9 +41,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from difflib import SequenceMatcher
 from typing import Any
 from urllib import error, request
 
@@ -76,6 +78,12 @@ _SKILL_CATALOG = """\
 - search_meetings: 과거 회의록에서 근거를 찾아 답한다.
   인자: query(필수, 사용자 질문 원문 그대로), filters.date_from/date_to(선택, YYYY-MM-DD —
   "지난달"·"이번 주" 같은 상대 표현도 [오늘 날짜] 기준으로 직접 계산해 채워라).
+  **업무·프로젝트의 진행 상황, 결정 사항, 일정, 수치, 담당자처럼 회의에서 나왔을 법한
+  사실을 묻는 질문은 "정보가 없습니다"라고 답하기 전에 반드시 먼저 이 Skill을
+  호출하라**(질문에 "회의"라는 단어가 없어도 마찬가지다). Context의 회의 목록에는
+  제목과 분석 여부만 있고 회의 내용은 없다 — 제목에 질문 키워드가 안 보인다는
+  이유로 "정보가 없다"고 단정하지 마라(2026-11-17, 통합 테스트에서 "타임아웃 몇 초로
+  하기로 했지?"에 검색 없이 "정보가 없습니다"로 답한 결함이 재현됐다).
 - analyze_meeting: **아직 분석하지 않은** 회의의 Transcript를 처음으로 요약·
   Action Item 추출한다(시간·비용이 드는 작업이라 **항상 실행 전 확인이 필요**
   하다 — call_skill로 골라도 바로 실행되지 않고 확인 배너가 먼저 뜬다). 인자:
@@ -162,7 +170,9 @@ _SKILL_CATALOG = """\
   내용이 title에 그대로 담긴 Task로 남는다(source_type=email/calendar). 목록을
   조회한 결과는 다음 턴에 그 데이터로 다시 판단하게 되니, 지금은 그냥 list를
   실행하면 된다 — 제목보다 자세한 이메일 본문 내용이 필요하면 read_email을
-  대신 써라.
+  대신 써라. **회의에서 나온 Action Item을 할 일로 추가해 달라는 요청에는
+  manage_tasks(action=create)를 쓰지 마라** — review_action_items(approve)를 써야
+  회의 근거가 연결된다. action_item_id를 모르면 get_meeting_analysis로 먼저 조회하라.
 
 Context에 없는 회의·제안은 존재를 지어내지 마라. 필요한 정보(회의 제목,
 어떤 Action Item인지 등)가 Context에도 사용자 문장에도 없으면 반드시
@@ -176,7 +186,8 @@ action="reply"로 무엇이 더 필요한지 되물어라.
 2026년 8월 21일 오후 6시입니다" — 날짜·시각은 ISO 8601 원문(2026-08-21T18:00:00+09:00)을
 그대로 옮기지 말고 "YYYY년 M월 D일 오전/오후 H시"처럼 자연스러운 한국어로 바꿔
 써라), (b) 그 정보가 없으면 "~에 대한 정보가 없습니다"처럼
-**지금 모른다고 정직하게 인정**하고 "제안함"·"할 일 관리"·"회의 관리" 같은
+**지금 모른다고 정직하게 인정**하고(단, 회의에서 나왔을 법한 업무 사실을 묻는
+질문이면 (b)로 답하기 전에 search_meetings를 먼저 호출해야 한다) "제안함"·"할 일 관리"·"회의 관리" 같은
 확인할 화면을 안내하라(예: "'신규 입사자 환영회' 일정 정보가 없습니다 —
 제안함이나 캘린더에서 직접 확인해 주세요"). 그 중간(있는지 없는지 모호하게
 얼버무리는 답)은 없다. **call_skill을 고를 때도 reply는 채워야 한다** — 확인이
@@ -480,7 +491,35 @@ def _with_default_context(context: dict[str, Any] | None, user_id: str) -> dict[
     return result or None
 
 
-def _format_context(context: dict[str, Any] | None) -> str:
+_RELATIVE_DAY_LABELS = {-1: "어제", 0: "오늘", 1: "내일", 2: "모레"}
+
+
+def _relative_day_label(value: str, timezone_name: str) -> str | None:
+    """ISO 8601 일정 시각을 사용자 timezone 기준 상대 날짜("오늘"·"내일" 등)로 바꾼다.
+
+    Router LLM이 "내일 무슨 일정 있어?"에 Context의 `2026-11-19T10:00:00+09:00`을
+    오늘 날짜와 비교하지 못하고 "내일 일정 정보가 없다"고 답한 결함이 재현됐다
+    (2026-11-17, 통합 테스트 시나리오 2) — 날짜 계산은 코드가 맡는다는 원칙(05 §1)에
+    따라 상대 날짜를 미리 계산해 Context에 함께 적는다. 파싱할 수 없거나 timezone
+    정보가 없는 값은 `None`을 돌려줘 원래 값만 표시한다.
+    """
+
+    from zoneinfo import ZoneInfo
+
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        zone = ZoneInfo(timezone_name)
+    except (ValueError, KeyError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    days = (parsed.astimezone(zone).date() - datetime.now(zone).date()).days
+    if days in _RELATIVE_DAY_LABELS:
+        return _RELATIVE_DAY_LABELS[days]
+    return f"{days}일 후" if days > 0 else f"{-days}일 전"
+
+
+def _format_context(context: dict[str, Any] | None, timezone_name: str = "Asia/Seoul") -> str:
     if not context:
         return "(회의·제안 Context 없음)"
     lines: list[str] = []
@@ -497,7 +536,8 @@ def _format_context(context: dict[str, Any] | None) -> str:
         for item in proposals:
             ref = f"message_id={item.get('message_id')}" if item.get("source_type") == "email" else f"calendar_id={item.get('calendar_id')} event_id={item.get('event_id')}"
             due_at = item.get("due_at")
-            when = f", 일정 시각={due_at}" if due_at else ""
+            label = _relative_day_label(due_at, timezone_name) if due_at else None
+            when = (f", 일정 시각={due_at} ({label})" if label else f", 일정 시각={due_at}") if due_at else ""
             lines.append(f"  - {ref}: {item.get('title')}{when}")
     pending_action_items = context.get("pending_action_items") or []
     if pending_action_items:
@@ -667,7 +707,7 @@ def route(
         "항상 한국어로 답하라.\n\n"
         f"[오늘 날짜] {_today(timezone_name)} ({timezone_name}) — '지난 주'·'이번 달' 같은 "
         "상대 시점은 이 날짜를 기준으로 직접 계산해서 채워라.\n\n"
-        f"[사용 가능한 Skill]\n{_SKILL_CATALOG}\n[Context]\n{_format_context(context)}"
+        f"[사용 가능한 Skill]\n{_SKILL_CATALOG}\n[Context]\n{_format_context(context, timezone_name)}"
         f"{_format_match_hint(_resolve_context_reference(text, context, history=history, base_url=base_url, api_key=api_key, model=model))}"
     )
     result = _chat_completion(
@@ -768,6 +808,102 @@ def _default_proposal_task(user_id: str, context: dict[str, Any] | None, argumen
     return {"title": title, "assignee_user_id": user_id, "due_at": None, "priority_hint": None}
 
 
+# Router가 Skill 없이 "정보가 없다"는 취지로 답했는지 판정하는 표현. 이런 답은
+# 회의록 검색을 건너뛴 결과일 수 있어 `_grounded_meeting_search()`로 한 번 더
+# 확인한다(2026-11-17, 통합 테스트 시나리오 1에서 재현). 단순히 "없습니다"를 찾으면
+# "내일 10시 배포 리허설이 있습니다. 그 외 일정은 없습니다."처럼 제안함 Context로
+# 이미 맞게 답한 경우까지 검색 결과로 덮어써 버린다(같은 날 시나리오 2에서 재현) —
+# "정보·내용·근거 자체가 없다/확인되지 않는다"는 표현만 대상으로 한다.
+_NO_INFORMATION_REPLY = re.compile(
+    r"(정보|내용|기록|언급|근거|자료)\s*(가|는|이|은|도)?\s*(없|확인되지\s*않|확인할\s*수\s*없|찾을\s*수\s*없)"
+    r"|확인되지\s*않습니다|확인할\s*수\s*없습니다|찾을\s*수\s*없습니다|알\s*수\s*없습니다"
+)
+# 할 일 생성 제목이 대기 중 Action Item 제목과 이 비율 이상 비슷하면 같은 항목으로 본다.
+_ACTION_ITEM_TITLE_MATCH_RATIO = 0.6
+
+
+def _analyzed_meeting_ids(context: dict[str, Any] | None) -> list[str]:
+    """Context의 회의 중 분석이 끝난(`has_analysis=True`) 회의 ID만 순서대로 반환한다."""
+
+    meetings = (context or {}).get("meetings") or []
+    return [str(item["meeting_id"]) for item in meetings if isinstance(item, dict) and item.get("meeting_id") and item.get("has_analysis") is True]
+
+
+def _normalize_for_title_match(value: str) -> str:
+    """제목 유사도 비교용으로 공백을 지우고 대소문자를 맞춘다."""
+
+    return re.sub(r"\s+", "", value).casefold()
+
+
+def _match_pending_action_item(user_id: str, context: dict[str, Any] | None, title: str) -> tuple[str, str] | None:
+    """할 일 생성 제목과 가장 비슷한 대기 중(pending) Action Item을 찾는다.
+
+    Router가 "통합 테스트 시나리오 정리하는 것만 할 일에 추가해" 같은 요청을
+    `review_action_items` 대신 `manage_tasks(create)`로 고르면 회의 근거 링크가
+    끊긴 수동 할 일이 생긴다(2026-11-17, 통합 테스트 시나리오 1에서 재현 —
+    프롬프트 지시만으로는 막지 못했다). 실행 직전에 Context의 분석 완료 회의를
+    조회해, 제목이 대기 중 Action Item과 충분히 비슷하면 그 항목을 돌려준다.
+
+    Args:
+        user_id: 요청 사용자. 회의 조회는 이 사용자 범위로만 한다.
+        context: Router에 전달한 Context(회의 목록 포함).
+        title: Router가 만들려던 할 일 제목.
+    Returns:
+        `(meeting_id, action_item_id)` 또는 비슷한 항목이 없으면 `None`.
+        분석 조회가 실패한 회의는 조용히 건너뛴다.
+    """
+
+    from app.action_item_api import get_meeting_analysis as _get_meeting_analysis
+
+    wanted = _normalize_for_title_match(title)
+    if not wanted:
+        return None
+    best: tuple[float, str, str] | None = None
+    for meeting_id in _analyzed_meeting_ids(context):
+        try:
+            data = _get_meeting_analysis(meeting_id, user_id)
+        except Exception:  # noqa: BLE001 - 조회 실패한 회의는 후보에서 뺀다.
+            continue
+        for item in data.get("action_items") or []:
+            if not isinstance(item, dict) or item.get("approval_status") != "pending" or not item.get("action_item_id"):
+                continue
+            ratio = SequenceMatcher(None, wanted, _normalize_for_title_match(str(item.get("title") or ""))).ratio()
+            if ratio >= _ACTION_ITEM_TITLE_MATCH_RATIO and (best is None or ratio > best[0]):
+                best = (ratio, meeting_id, str(item["action_item_id"]))
+    return (best[1], best[2]) if best else None
+
+
+async def _grounded_meeting_search(request_: WorkflowRequest, text: str, context: dict[str, Any] | None) -> WorkflowResult | None:
+    """분석된 회의가 있으면 회의록 검색을 실행해 근거가 있는 결과만 돌려준다.
+
+    Router가 Skill 없이 "정보가 없습니다"라고 답한 경우의 보완 경로다. 검색이
+    근거 부족(`insufficient_evidence`)이거나 실패하면 `None`을 돌려줘 호출자가
+    원래 답을 그대로 쓰게 한다 — 이 보완 때문에 질문 처리 자체가 실패하지는 않는다.
+    """
+
+    if not _analyzed_meeting_ids(context):
+        return None
+    from app.a2a.runtime import workflow_registry
+
+    try:
+        sub_result = await workflow_registry().execute(
+            WorkflowRequest(
+                skill_id="search_meetings",
+                task_id=request_.task_id,
+                thread_id=request_.thread_id,
+                message_id=request_.message_id,
+                user_id=request_.user_id,
+                payload={"query": text, "limit": 5, "user_id": request_.user_id},
+            )
+        )
+    except Exception:  # noqa: BLE001 - 보완 검색 실패는 원래 답으로 대체한다.
+        return None
+    data = sub_result.data.get("data") if sub_result.data else None
+    if not isinstance(data, dict) or data.get("insufficient_evidence") is not False:
+        return None
+    return sub_result
+
+
 async def assistant_ask_workflow(request_: WorkflowRequest) -> WorkflowResult:
     """자연어 채팅 한 턴을 처리하는 Skill Workflow — Drawer의 Skill 드롭다운을 대체한다.
 
@@ -807,6 +943,21 @@ async def assistant_ask_workflow(request_: WorkflowRequest) -> WorkflowResult:
         routed = route(text, context=context, history=history, timezone_name=timezone_name)
         if routed.action == "reply" or routed.skill_id is None:
             reply = routed.reply or "죄송해요, 다시 한 번 말씀해 주시겠어요?"
+            if _NO_INFORMATION_REPLY.search(reply):
+                searched = await _grounded_meeting_search(request_, text, context)
+                if searched is not None:
+                    search_data = searched.data.get("data") if searched.data else None
+                    reply = phrase_answer(text, "search_meetings", search_data, markdown=searched.markdown)
+                    envelope = {"reply": reply, "executed_skill_id": "search_meetings", "pending_action": None}
+                    return WorkflowResult(
+                        artifact_name="assistant_ask",
+                        artifact_description="Natural-language reply backed by a fallback meeting search.",
+                        text=json.dumps({"type": "assistant_reply", "data": envelope}, ensure_ascii=False),
+                        data={"type": "assistant_reply", "data": envelope},
+                        markdown=reply,
+                        warnings=searched.warnings,
+                        mock=False,
+                    )
             return WorkflowResult(
                 artifact_name="assistant_ask",
                 artifact_description="Natural-language reply with no skill call.",
@@ -864,6 +1015,13 @@ async def assistant_ask_workflow(request_: WorkflowRequest) -> WorkflowResult:
                 markdown=reply,
                 mock=False,
             )
+        if skill_id == "manage_tasks" and arguments.get("action") == "create" and arguments.get("title"):
+            matched = _match_pending_action_item(request_.user_id, context, str(arguments["title"]))
+            if matched is not None:
+                # 회의 Action Item을 수동 할 일로 새로 만들지 않고 그 항목을 승인한다 —
+                # 승인은 사용자의 명시적 요청이라 확인 배너 없이 실행된다.
+                skill_id = "review_action_items"
+                arguments = {"meeting_id": matched[0], "decisions": [{"action_item_id": matched[1], "decision": "approve"}]}
         if _requires_confirmation(skill_id, arguments):
             confirm_reply = routed.reply or f"'{skill_id}'를 요청하신 내용대로 실행할까요?"
             pending_action = {"skill_id": skill_id, "arguments": arguments}
@@ -891,6 +1049,11 @@ async def assistant_ask_workflow(request_: WorkflowRequest) -> WorkflowResult:
     sub_result = await workflow_registry().execute(sub_request)
     result_data = sub_result.data.get("data") if sub_result.data else sub_result.text
     reply = phrase_answer(text, skill_id, result_data, markdown=sub_result.markdown)
+    if skill_id == "read_email" and arguments.get("query") and "30일" not in reply:
+        # 카탈로그는 검색어 조회 결과에 "최근 30일" 제한을 함께 말하라고 지시하지만,
+        # 최종 문장을 만드는 `phrase_answer()`는 그 지시를 모른다 — 통합 테스트
+        # (2026-11-17)에서 안내가 빠진 답이 재현돼 코드로 덧붙인다.
+        reply = f"{reply}\n\n(최근 30일 내 메일에서 검색한 결과입니다 — 더 오래된 메일은 검색되지 않습니다.)"
 
     # 회의 분석(또는 저장된 분석 재조회) 뒤 아직 검토 안 한 Action Item이 있으면
     # 할 일로 추가할지 먼저 물어본다(2026-08-17, 사용자 요청 — Human-in-the-loop).
